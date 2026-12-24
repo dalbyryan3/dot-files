@@ -69,6 +69,8 @@ set smartcase
 set tabstop=4 shiftwidth=4 softtabstop=4 expandtab
 " Allow for switching between edited buffers
 set hidden
+" Keep a file's final newline as found
+set nofixendofline
 " Turn off flashing/visual bell, may need newer Vim version (7.4+) so may need to comment out
 set belloff=all
 " Allow backspace of previously inserted characters
