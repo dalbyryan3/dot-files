@@ -5,19 +5,14 @@
 
 local jdtls = require('jdtls')
 
--- Find the jdtls executable installed by Mason
-local mason_registry = require('mason-registry')
-local jdtls_pkg = mason_registry.get_package('jdtls')
-local jdtls_path = jdtls_pkg:get_install_path()
-local launcher = vim.fn.glob(jdtls_path .. '/plugins/org.eclipse.equinox.launcher_*.jar')
-local config_dir = jdtls_path .. '/config_linux'
-
 -- Unique data directory per project (avoids reindexing when switching projects)
 local project_name = vim.fn.fnamemodify(vim.fn.getcwd(), ':p:h:t')
 local workspace_dir = vim.fn.stdpath('data') .. '/jdtls-workspaces/' .. project_name
 
--- Root detection: look for bemol-generated .project, or standard build files
-local root_dir = require('jdtls.setup').find_root({
+local bemol_folders, brazil_ws = require('bemol').ws_root_folders(vim.fs.dirname(vim.api.nvim_buf_get_name(0)))
+
+-- In a Brazil workspace one jdtls serves every package; elsewhere, root at the project
+local root_dir = brazil_ws or require('jdtls.setup').find_root({
   '.project',        -- bemol generates this
   'build.gradle.kts',
   'build.gradle',
@@ -28,22 +23,14 @@ local root_dir = require('jdtls.setup').find_root({
 })
 
 local config = {
-  cmd = {
-    'java',
-    '-Declipse.application=org.eclipse.jdt.ls.core.id1',
-    '-Dosgi.bundles.defaultStartLevel=4',
-    '-Declipse.product=org.eclipse.jdt.ls.core.product',
-    '-Dlog.protocol=true',
-    '-Dlog.level=ALL',
-    '-Xmx2g',
-    '--add-modules=ALL-SYSTEM',
-    '--add-opens', 'java.base/java.util=ALL-UNNAMED',
-    '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
-    '-jar', launcher,
-    '-configuration', config_dir,
-    '-data', workspace_dir,
-  },
+  -- Mason's jdtls wrapper picks the per-OS launcher config
+  cmd = { 'jdtls', '--jvm-arg=-Xmx2g', '-data', workspace_dir },
   root_dir = root_dir,
+  -- jdtls ignores shutdown while importing; a leftover server locks the shared -data workspace
+  exit_timeout = true,
+  init_options = {
+    workspaceFolders = vim.tbl_map(vim.uri_from_fname, bemol_folders),
+  },
   settings = {
     java = {
       -- Let bemol-generated .classpath/.settings handle most config
@@ -72,11 +59,14 @@ local config = {
     },
   },
   capabilities = require('cmp_nvim_lsp').default_capabilities(),
-  on_attach = function(client, bufnr)
-    -- nvim-jdtls extras: code generation, organize imports, extract variable/method
-    jdtls.setup_dap({ hotcodereplace = 'auto' })
-    require('jdtls.setup').add_commands()
-  end,
 }
+
+if brazil_ws then
+  -- Bemol's .classpath is the project model; jdtls's Gradle and Maven import fail outside brazil-build
+  -- and overwrite Bemol's .project and .classpath
+  config.settings.java.import = { gradle = { enabled = false }, maven = { enabled = false } }
+  -- jdtls reads import settings only from initialize; nvim-jdtls sends settings after it
+  config.init_options.settings = config.settings
+end
 
 jdtls.start_or_attach(config)

@@ -22,6 +22,21 @@ vim.opt.signcolumn = 'yes'
 -- Lower CursorHold delay for faster document highlight (default 4000ms)
 vim.opt.updatetime = 300
 
+if vim.g.neovide then
+  -- Neovide draws Nerd Font glyphs itself; terminals need a Nerd Font installed
+  vim.g.have_nerd_font = true
+  vim.g.neovide_cursor_animation_length = 0
+  vim.g.neovide_position_animation_length = 0
+  vim.g.neovide_scroll_animation_length = 0
+  -- Neovide forwards keys as-is, so Cmd-V needs a mapping: https://neovide.dev/faq.html
+  vim.keymap.set({ 'n', 'i', 'v', 't' }, '<D-v>', function()
+    vim.api.nvim_paste(vim.fn.getreg('+'), true, -1)
+  end, { silent = true, desc = 'Paste' })
+  -- nvim_paste does not insert into the command line
+  vim.keymap.set('c', '<D-v>', '<C-R>+', { desc = 'Paste' })
+  vim.keymap.set({ 'n', 'i', 'v' }, '<D-s>', vim.cmd.write, { desc = 'Save' })
+end
+
 require('lazy').setup({
   -- Colorscheme (overrides .vimrc's joshdick/onedark.vim which remains for plain vim)
   {
@@ -57,6 +72,7 @@ require('lazy').setup({
   {'tpope/vim-tbone'},
   {'tpope/vim-rsi'},
   {'tpope/vim-abolish'},
+  { 'lewis6991/gitsigns.nvim', config = true },
   {'ntpeters/vim-better-whitespace'},
   {'junegunn/fzf'},
   {'junegunn/fzf.vim'},
@@ -77,6 +93,37 @@ require('lazy').setup({
   {
     'folke/trouble.nvim',
     dependencies = { 'nvim-tree/nvim-web-devicons' },
+    opts = vim.g.have_nerd_font and {} or {
+      icons = {
+        indent = { fold_open = 'v ', fold_closed = '> ' },
+        folder_open = '',
+        folder_closed = '',
+      },
+      -- Same groups as the default diagnostics mode, minus the file icon
+      modes = {
+        diagnostics = { groups = { { 'directory' }, { 'filename', format = '{basename} {count}' } } },
+      },
+    },
+  },
+  {
+    'akinsho/bufferline.nvim',
+    version = '*',
+    -- Off by default; load with :Lazy load bufferline.nvim
+    lazy = true,
+    dependencies = { 'nvim-tree/nvim-web-devicons' },
+    opts = vim.g.have_nerd_font and {} or {
+      options = {
+        show_buffer_icons = false,
+        buffer_close_icon = 'x',
+        close_icon = 'x',
+        left_trunc_marker = '<',
+        right_trunc_marker = '>',
+      },
+    },
+  },
+  {
+    'OXY2DEV/markview.nvim',
+    lazy = false,
   },
   {
     'windwp/nvim-autopairs',
@@ -89,22 +136,16 @@ require('lazy').setup({
   },
   {
     'nvim-treesitter/nvim-treesitter',
+    branch = 'main',
+    lazy = false,
     build = ':TSUpdate',
     config = function()
-      require('nvim-treesitter.configs').setup({
-        ensure_installed = {
-          'c', 'lua', 'vim', 'vimdoc', 'query',
-          'java', 'kotlin',
-          'javascript', 'typescript', 'html',
-          'elixir', 'heex',
-          'smithy',
-        },
-        sync_install = false,
-        highlight = { enable = true },
-        indent = {
-          enable = true,
-          disable = { 'java' },
-        },
+      vim.api.nvim_create_autocmd('FileType', {
+        callback = function(ev)
+          if pcall(vim.treesitter.start, ev.buf) and ev.match ~= 'java' then
+            vim.bo[ev.buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+          end
+        end,
       })
     end,
   },
@@ -149,10 +190,46 @@ vim.lsp.config('smithy_ls', {
 
 -- Mason installs servers, mason-lspconfig auto-enables them via vim.lsp.enable()
 require('mason').setup({
+  -- A tool installed outside Mason wins, e.g. a tree-sitter CLI built where Mason's binary cannot run
+  PATH = 'append',
   pip = {
     install_args = { '--constraint', os.getenv('HOME') .. '/.config/pip/constraints.txt' },
   },
 })
+-- c, lua, vim, vimdoc, query, markdown, and markdown_inline ship with Neovim
+local ts_parsers = {
+  'java', 'kotlin',
+  'javascript', 'typescript', 'html',
+  'elixir', 'heex',
+  'smithy',
+}
+local function install_ts_parsers()
+  require('nvim-treesitter').install(ts_parsers)
+end
+local function tree_sitter_runs()
+  return vim.fn.executable('tree-sitter') == 1 and vim.system({ 'tree-sitter', '--version' }):wait().code == 0
+end
+if tree_sitter_runs() then
+  install_ts_parsers()
+else
+  local registry = require('mason-registry')
+  registry.refresh(vim.schedule_wrap(function()
+    local pkg = registry.get_package('tree-sitter-cli')
+    -- Mason's prebuilt binary needs a recent glibc, so it does not run on older systems
+    local function install_or_warn()
+      if tree_sitter_runs() then
+        return install_ts_parsers()
+      end
+      vim.notify('tree-sitter CLI unavailable, so only built-in parsers work. Install it, e.g. with Rust:'
+        .. ' cargo install tree-sitter-cli --locked', vim.log.levels.WARN)
+    end
+    if pkg:is_installed() then
+      return install_or_warn()
+    end
+    pkg:install({}, vim.schedule_wrap(install_or_warn))
+  end))
+end
+
 require('mason-lspconfig').setup({
   ensure_installed = {
     'ts_ls', 'basedpyright', 'ruby_lsp', 'smithy_ls',
@@ -175,8 +252,15 @@ vim.api.nvim_create_autocmd('LspAttach', {
     vim.keymap.set('n', 'g.', vim.lsp.buf.code_action, opts)
     vim.keymap.set('n', 'tr', function() require('trouble').toggle('diagnostics') end, opts)
 
-    -- Highlight other references of symbol under cursor
     local client = vim.lsp.get_client_by_id(ev.data.client_id)
+    for _, folder in ipairs(require('bemol').ws_root_folders(vim.fs.dirname(ev.file))) do
+      local known = vim.iter(client and client.workspace_folders or {}):any(function(f) return f.name == folder end)
+      if not known then
+        vim.lsp.buf.add_workspace_folder(folder)
+      end
+    end
+
+    -- Highlight other references of symbol under cursor
     if client and client:supports_method('textDocument/documentHighlight') then
       vim.api.nvim_create_autocmd({ 'CursorHold', 'CursorHoldI' }, {
         buffer = ev.buf,
@@ -287,4 +371,21 @@ cmp.setup.cmdline(':', {
     { { name = 'path' } },
     { { name = 'cmdline' } }
   ),
+})
+
+vim.api.nvim_create_autocmd('BufReadPost', {
+  callback = function(ev) require('bemol').watch(ev.file) end,
+})
+
+-- :Files over the git-tracked files of every Brazil workspace package, per the fzf.vim README "Customizing Files command" example
+vim.cmd([[
+command! -bang WFiles
+  \ if empty(findfile('packageInfo', '.;')) | echohl WarningMsg | echom 'Not in Brazil workspace' | echohl None |
+  \ else | call fzf#vim#files(fnamemodify(findfile('packageInfo', '.;'), ':p:h'),
+  \ fzf#vim#with_preview({'source': 'for d in src/*/; do git -C "$d" ls-files | sed "s|^|$d|"; done'}), <bang>0) | endif
+]])
+
+-- Fugitive only marks visible status windows stale on save; reload them now
+vim.api.nvim_create_autocmd('BufWritePost', {
+  callback = function(ev) vim.fn['fugitive#DidChange'](ev.buf) end,
 })

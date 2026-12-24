@@ -12,6 +12,7 @@ node_modules/
 # Ignore everything in .config/ by default, whitelist what we track
 .config/*
 !.config/nvim/
+!.config/neovide/
 bin/
 *.pkl
 *.hdf5
